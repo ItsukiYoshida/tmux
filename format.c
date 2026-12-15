@@ -1,4 +1,4 @@
-/* $OpenBSD: format.c,v 1.437 2026/11/16 14:00:11 nicm Exp $ */
+/* $OpenBSD: format.c,v 1.446 2026/12/14 17:11:48 nicm Exp $ */
 
 /*
  * Copyright (c) 2011 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -437,11 +437,11 @@ format_job_get(struct format_expand_state *es, const char *cmd)
 		fj->expanded = xstrdup(expanded);
 		force = 1;
 	} else
-		force = (ft->flags & FORMAT_FORCE);
+		force = (fj->job == NULL && (ft->flags & FORMAT_FORCE));
 
 	t = time(NULL);
 	if (force && fj->job != NULL)
-	       job_free(fj->job);
+		job_free(fj->job);
 	if (force || (fj->job == NULL && fj->last != t)) {
 		fj->job = job_run(expanded, 0, NULL, NULL, NULL,
 		    server_client_get_cwd(ft->client, NULL), format_job_update,
@@ -1017,7 +1017,7 @@ format_cb_history_bytes(struct format_tree *ft)
 	for (i = 0; i < gd->hsize + gd->sy; i++) {
 		gl = grid_get_line(gd, i);
 		size += gl->cellsize * sizeof *gl->celldata;
-		size += gl->extdsize * sizeof *gl->extddata;
+		size += gl->extdalloc * sizeof *gl->extddata;
 	}
 	size += (gd->hsize + gd->sy) * sizeof *gl;
 
@@ -1043,7 +1043,7 @@ format_cb_history_all_bytes(struct format_tree *ft)
 	for (i = 0; i < lines; i++) {
 		gl = grid_get_line(gd, i);
 		cells += gl->cellsize;
-		extended_cells += gl->extdsize;
+		extended_cells += gl->extdalloc;
 	}
 
 	xasprintf(&value, "%u,%zu,%u,%zu,%u,%zu", lines,
@@ -1680,6 +1680,15 @@ format_cb_client_name(struct format_tree *ft)
 {
 	if (ft->c != NULL && ft->c->name != NULL)
 		return (xstrdup(ft->c->name));
+	return (NULL);
+}
+
+/* Callback for client_pending. */
+static void *
+format_cb_client_pending(struct format_tree *ft)
+{
+	if (ft->c != NULL && (ft->c->tty.flags & TTY_OPENED))
+		return (format_printf("%zu", EVBUFFER_LENGTH(ft->c->tty.out)));
 	return (NULL);
 }
 
@@ -2728,6 +2737,15 @@ format_cb_pane_pb_state(struct format_tree *ft)
 	return (NULL);
 }
 
+/* Callback for pane_program_kind. */
+static void *
+format_cb_pane_program_kind(struct format_tree *ft)
+{
+	if (ft->wp == NULL || ft->wp->program_kind == NULL)
+		return (NULL);
+	return (xstrdup(ft->wp->program_kind));
+}
+
 /* Callback for pane_program_message. */
 static void *
 format_cb_pane_program_message(struct format_tree *ft)
@@ -2821,91 +2839,36 @@ format_cb_pane_tty(struct format_tree *ft)
 static void *
 format_cb_pane_unzoomed_height(struct format_tree *ft)
 {
-	struct window_pane	*wp = ft->wp;
-	struct window		*w;
-	struct layout_cell	*lc, *root;
-	int			 status, floating, xoff, yoff;
-	u_int			 sx, sy;
+	struct layout_geometry	g;
 
-	if (wp == NULL)
+	if (ft->wp == NULL || !layout_get_pane_geometry(ft->wp, 1, &g))
 		return (NULL);
-	w = wp->window;
-
-	lc = wp->saved_layout_cell;
-	if (lc == NULL)
-		lc = wp->layout_cell;
-	if (lc == NULL)
-		return (NULL);
-	sy = lc->g.sy;
-	floating = (lc->flags & LAYOUT_CELL_FLOATING);
-
-	root = w->saved_layout_root;
-	if (root == NULL)
-		root = w->layout_root;
-	if (lc == wp->saved_layout_cell && !floating)
-		status = window_get_pane_status(w);
-	else
-		status = window_pane_get_pane_status(wp);
-	if (window_border_type_is_separate(w)) {
-		xoff = lc->g.xoff;
-		yoff = lc->g.yoff;
-		sx = lc->g.sx;
-		layout_apply_borders(w, root, lc, &xoff, &yoff, &sx, &sy);
-	} else if (!floating &&
-	    root != NULL &&
-	    layout_add_horizontal_border(root, lc, status) &&
-	    sy > 1)
-		sy--;
-
-	return (format_printf("%u", sy));
+	return (format_printf("%u", g.sy));
 }
 
 /* Callback for pane_unzoomed_width. */
 static void *
 format_cb_pane_unzoomed_width(struct format_tree *ft)
 {
-	struct window_pane	*wp = ft->wp;
-	struct window		*w;
-	struct layout_cell	*lc, *root;
-	int			 saved, sb_w, sb_pad, xoff, yoff;
-	u_int			 sx, sy;
+	struct layout_geometry	g;
 
-	if (wp == NULL)
+	if (ft->wp == NULL || !layout_get_pane_geometry(ft->wp, 1, &g))
 		return (NULL);
-	w = wp->window;
+	return (format_printf("%u", g.sx));
+}
 
-	lc = wp->saved_layout_cell;
-	saved = (lc != NULL);
-	if (lc == NULL)
-		lc = wp->layout_cell;
-	if (lc == NULL)
+/* Callback for pane_visible. */
+static void *
+format_cb_pane_visible(struct format_tree *ft)
+{
+	if (ft->wp == NULL)
 		return (NULL);
-	sx = lc->g.sx;
-
-	root = w->saved_layout_root;
-	if (root == NULL)
-		root = w->layout_root;
-	xoff = lc->g.xoff;
-	yoff = lc->g.yoff;
-	sy = lc->g.sy;
-	layout_apply_borders(w, root, lc, &xoff, &yoff, &sx, &sy);
-
-	if ((saved && !SCREEN_IS_ALTERNATE(&wp->base) &&
-	    w->sb == PANE_SCROLLBARS_ALWAYS) ||
-	    (!saved && window_pane_scrollbar_reserve(wp))) {
-		sb_w = wp->scrollbar_style.width;
-		sb_pad = wp->scrollbar_style.pad;
-		if (sb_w < 1)
-			sb_w = 1;
-		if (sb_pad < 0)
-			sb_pad = 0;
-		if ((int)sx - sb_w - sb_pad < PANE_MINIMUM)
-			sx = PANE_MINIMUM;
-		else
-			sx -= sb_w + sb_pad;
-	}
-
-	return (format_printf("%u", sx));
+	if (ft->wp->flags & PANE_DESTROYED)
+		return (xstrdup("0"));
+	redraw_update_scenes();
+	if (ft->wp->visible_scenes != 0)
+		return (xstrdup("1"));
+	return (xstrdup("0"));
 }
 
 /* Callback for pane_width. */
@@ -3791,6 +3754,9 @@ static const struct format_table_entry format_table[] = {
 	{ "client_name", FORMAT_TABLE_STRING,
 	  format_cb_client_name
 	},
+	{ "client_pending", FORMAT_TABLE_STRING,
+	  format_cb_client_pending
+	},
 	{ "client_pid", FORMAT_TABLE_STRING,
 	  format_cb_client_pid
 	},
@@ -4091,6 +4057,9 @@ static const struct format_table_entry format_table[] = {
 	{ "pane_private_modes", FORMAT_TABLE_STRING,
 	  format_cb_pane_private_modes
 	},
+	{ "pane_program_kind", FORMAT_TABLE_STRING,
+	  format_cb_pane_program_kind
+	},
 	{ "pane_program_message", FORMAT_TABLE_STRING,
 	  format_cb_pane_program_message
 	},
@@ -4138,6 +4107,9 @@ static const struct format_table_entry format_table[] = {
 	},
 	{ "pane_unzoomed_width", FORMAT_TABLE_STRING,
 	  format_cb_pane_unzoomed_width
+	},
+	{ "pane_visible", FORMAT_TABLE_STRING,
+	  format_cb_pane_visible
 	},
 	{ "pane_width", FORMAT_TABLE_STRING,
 	  format_cb_pane_width
@@ -4674,7 +4646,7 @@ format_pretty_time(time_t t, int seconds)
 {
 	struct tm	now_tm, tm;
 	time_t		now, age;
-	char		s[9];
+	char		s[64];
 
 	time(&now);
 	if (now < t)
@@ -4778,6 +4750,7 @@ format_find(struct format_tree *ft, const char *key, uint64_t modifiers,
 	const char			*errstr;
 	time_t				 t = 0;
 	struct tm			 tm;
+	size_t				 n;
 
 	o = options_parse_get(global_options, key, &array_key, 0);
 	if (o == NULL && ft->wp != NULL)
@@ -4855,7 +4828,10 @@ found:
 			if (time_format != NULL) {
 				if (localtime_r(&t, &tm) == NULL)
 					return (NULL);
-				format_strftime(s, sizeof s, time_format, &tm);
+				n = format_strftime(s, sizeof s, time_format,
+				    &tm);
+				if (n == 0)
+					*s = '\0';
 			} else {
 				if (ctime_r(&t, s) == NULL)
 					return (NULL);
@@ -5447,6 +5423,7 @@ format_loop_sessions(struct format_expand_state *es, const char *fmt)
 	else
 		value = xstrdup("");
 	evbuffer_free(buffer);
+	free(l);
 	return (value);
 }
 
@@ -5584,6 +5561,7 @@ format_loop_windows(struct format_expand_state *es, const char *fmt)
 	else
 		value = xstrdup("");
 	evbuffer_free(buffer);
+	free(l);
 	return (value);
 }
 
@@ -5649,6 +5627,7 @@ format_loop_panes(struct format_expand_state *es, const char *fmt)
 	else
 		value = xstrdup("");
 	evbuffer_free(buffer);
+	free(l);
 	return (value);
 }
 
@@ -5960,6 +5939,7 @@ format_loop_clients(struct format_expand_state *es, const char *fmt)
 	else
 		value = xstrdup("");
 	evbuffer_free(buffer);
+	free(l);
 	return (value);
 }
 

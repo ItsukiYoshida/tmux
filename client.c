@@ -1,4 +1,4 @@
-/* $OpenBSD: client.c,v 1.169 2026/10/27 08:38:40 nicm Exp $ */
+/* $OpenBSD: client.c,v 1.171 2026/12/14 13:47:50 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -106,7 +106,7 @@ client_connect(struct event_base *base, const char *path, uint64_t flags)
 {
 	struct sockaddr_un	sa;
 	size_t			size;
-	int			fd, lockfd = -1, locked = 0;
+	int			fd, lockfd = -1, locked = 0, saved_errno;
 	char		       *lockfile = NULL;
 
 	memset(&sa, 0, sizeof sa);
@@ -124,8 +124,9 @@ retry:
 
 	log_debug("trying connect");
 	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == -1) {
-		log_debug("connect failed: %s", strerror(errno));
-		if (errno != ECONNREFUSED && errno != ENOENT)
+		saved_errno = errno;
+		log_debug("connect failed: %s", strerror(saved_errno));
+		if (saved_errno != ECONNREFUSED && saved_errno != ENOENT)
 			goto failed;
 		if (flags & CLIENT_NOSTARTSERVER)
 			goto failed;
@@ -157,8 +158,10 @@ retry:
 		}
 
 		if (lockfd >= 0 && unlink(path) != 0 && errno != ENOENT) {
+			saved_errno = errno;
 			free(lockfile);
 			close(lockfd);
+			errno = saved_errno;
 			return (-1);
 		}
 		fd = server_start(client_proc, flags, base, lockfd, lockfile);
@@ -177,6 +180,7 @@ failed:
 		close(lockfd);
 	}
 	close(fd);
+	errno = saved_errno;
 	return (-1);
 }
 
@@ -531,8 +535,13 @@ client_signal(int sig)
 			}
 		}
 	} else if (!client_attached) {
-		if (sig == SIGTERM || sig == SIGHUP)
+		if (sig == SIGINT && (client_flags & CLIENT_CONTROL))
+			return;
+		if (sig == SIGINT || sig == SIGTERM || sig == SIGHUP) {
+			if (~client_flags & CLIENT_CONTROL)
+				client_exitval = 1;
 			proc_exit(client_proc);
+		}
 	} else {
 		switch (sig) {
 		case SIGHUP:
@@ -566,9 +575,18 @@ client_signal(int sig)
 /* Callback for file write error or close. */
 static void
 client_file_check_cb(__unused struct client *c, __unused const char *path,
-    __unused int error, __unused int closed, __unused struct evbuffer *buffer,
+    int error, __unused int closed, __unused struct evbuffer *buffer,
     __unused void *data)
 {
+	if (error != 0 &&
+	    !client_attached &&
+	    (~client_flags & CLIENT_CONTROL)) {
+		if (error != EPIPE)
+			client_exitval = 1;
+		client_exitflag = 1;
+		proc_exit(client_proc);
+		return;
+	}
 	if (client_exitflag)
 		client_exit();
 }
